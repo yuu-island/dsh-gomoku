@@ -1,0 +1,14 @@
+# dsh-wzq：在 DSH 会话里下五子棋 —— 插件当裁判（存盘 / 校验落子 / 判胜负 / 放水提示），
+# 对手是「当前会话里的 AI 人格」，不另开对话、不另调模型；说「切 AI / 人机」时才由内置代码 AI 接管。
+- insert:
+    - id: wzq
+      name: '@local/dsh-wzq'
+      config:
+        # 注入位置：118 = 跟在身份/人设、近几轮之后；一般不用改
+        order: 118
+        # 会话隔离（可选）。
+        # 不填 injectUnder / excludeUnder（保持注释）= 所有会话都能下棋。
+        # 想只在自己工作区里用，就打开下面两行，把路径换成你的：
+        # injectUnder: ['D:\my-work\']
+        # excludeUnder: ['D:\my-work\scratch\']
+        enabled: true
