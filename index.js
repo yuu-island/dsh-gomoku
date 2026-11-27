@@ -120,6 +120,14 @@ function flatten(content) {
   return ''
 }
 
+/** 去掉 markdown 装饰：**H8**、`H8`、~~H8~~、「H8」都该按 H8 处理。
+ *  AI 回复里坐标常被自己加了加粗，带 ** 时正则认不出来 —— 先剥掉再解析。 */
+function demark(s) {
+  return String(s ?? '')
+    .replace(/[*`~]/g, '')
+    .replace(/[「」『』【】〔〕“”‘’"']/g, '')
+}
+
 /** 解析「列字母 + 行号」；失败返回 null */
 function parseCoordFrom(m) {
   const colLetter = String(m[1] ?? '').toUpperCase()
@@ -131,7 +139,7 @@ function parseCoordFrom(m) {
 
 /** 玩家的消息：整条就是坐标，或「落 H8 / 下到 H8」这种以坐标收尾的指令 */
 function parseUserCoord(text) {
-  const t = String(text ?? '').trim()
+  const t = demark(text).trim()
   let m = t.match(/^([A-Oa-o])\s*[- :：]?\s*(1[0-5]|[1-9])\s*[。.!！]?$/)
   if (m) return parseCoordFrom(m)
   // 必须落在句尾：像「如果下 H8 会被堵吗」这种讨论不该被当成落子
@@ -144,7 +152,7 @@ function parseUserCoord(text) {
 
 /** 对方（assistant）的回复里认出它实际落子：只认第一人称「我落 H8」或整条就是坐标 */
 function parseAssistantCoord(text) {
-  const t = String(text ?? '').trim()
+  const t = demark(text).trim()
   /** 假设句不算落子：坐标前后挨着「如果 / 的话 / 要是 / 就…」这类词就跳过 */
   const conditional = (m) => {
     const before = t.slice(Math.max(0, m.index - 10), m.index)
@@ -264,19 +272,29 @@ export function apply(ctx, config = {}) {
     : DEFAULT_EXCLUDE_UNDER
   ).map(normPath)
 
+  /** 聊天里的「下五子棋 / 悔棋 / 认输 / 重开」这类指令默认关闭：
+   *  开局和操作一律点面板按钮（按钮背后就是同一批路由），聊天只用来落子。
+   *  想要老行为（说「下五子棋」就开局）：config.chatCommands = true。 */
+  const chatCommands = config.chatCommands === true
+
   /** sessionId -> game */
   const games = new Map()
 
+  /** sessionId -> 是否在下棋范围内（只在收到过消息时才知道 cwd）。
+   *  用途：挡住「面板能开局、助手落不了子」的错位 —— 被 excludeUnder 排除的会话直接不许开局。 */
+  const scopeBySid = new Map()
+
   /** 会话隔离判定（与 fish 系列同一套逻辑）：
-   *  先排除、再白名单；两个列表都为空时不做隔离（所有人都能用）。
-   *  拿不到 cwd 一律不工作；任何异常都返回 false。
+   *  先排除、再白名单；两个列表都为空时不做隔离（所有会话都能用，也不要求 cwd）。
+   *  配了名单却拿不到 cwd → 一律不工作；任何异常都返回 false。
    */
   function allow(context) {
     try {
+      // 未配置任何名单 = 不限位置：发布给别人时是最省事、也最不会误伤的模式
+      if (injectUnder.length === 0 && excludeUnder.length === 0) return true
       const s = context?.agent?.session
       const cwd = String(s?.cwd ?? s?.header?.cwd ?? '')
       if (!cwd) return false
-      if (injectUnder.length === 0 && excludeUnder.length === 0) return true
       const dir = normPath(cwd)
       if (excludeUnder.some((p) => dir.startsWith(p))) return false
       if (injectUnder.length === 0) return true
@@ -541,57 +559,66 @@ export function apply(ctx, config = {}) {
   function handle(sid, role, text) {
     const g = games.get(sid)
 
-    // 没有对局 / 已结束：只听开局与重开
-    if (!g || g.over) {
-      if (role === 'user' && isStartCommand(text)) {
-        games.set(sid, newGame())
-        return
-      }
-      if (role === 'user' && g && g.over && isRestart(text)) {
-        // 重开保持原来的人机/人格模式与先后手，别悄悄切回人格
-        games.set(sid, newGame(userColorOf(g), g.aiMode))
-      }
-      return
-    }
-
-    if (role === 'user') {
-      if (isRestart(text)) {
-        games.set(sid, newGame(userColorOf(g), g.aiMode))
-        return
-      }
-      if (isResign(text)) {
-        g.over = true
-        g.winner = otherColor(userColorOf(g))
-        g.endReason = 'resign'
-        return
-      }
-      if (isUndo(text)) {
-        // 跟路由同一套规矩：盘上只有对手一手时，「悔」了也只会让它原样再下一手
-        const only = g.moves.length === 1 ? g.moves[0] : null
-        if (only && only.p !== userColorOf(g)) return
-        if (undo(g)) resumeAfterUndo(sid, g)
-        return
-      }
-      if (isAiSwitch(text)) {
-        g.aiMode = true
-        aiStep(g)
-        return
-      }
-      if (isAiOff(text)) {
-        g.aiMode = false
-        if (!g.over && isBotTurn(g)) {
-          nudge(sid, `切回你了，棋盘上该你走（${turnColor(g) === BLACK ? '黑' : '白'}）。`)
+    // 聊天里的「下五子棋 / 悔棋 / 认输 / 重开」这类指令默认不再生效：
+    // 一律走面板按钮（按钮背后就是同一批路由），避免「重新开始整理文件」被误当成开局。
+    // 想要老行为：配置 chatCommands: true。
+    if (chatCommands) {
+      if (!g || g.over) {
+        if (role === 'user' && isStartCommand(text)) {
+          games.set(sid, newGame())
+          return
+        }
+        if (role === 'user' && g && g.over && isRestart(text)) {
+          // 重开保持原来的人机/人格模式与先后手，别悄悄切回人格
+          games.set(sid, newGame(userColorOf(g), g.aiMode))
         }
         return
       }
-      if (isNoMercy(text)) {
-        g.mercy = false
-        return
+
+      if (role === 'user') {
+        if (isRestart(text)) {
+          games.set(sid, newGame(userColorOf(g), g.aiMode))
+          return
+        }
+        if (isResign(text)) {
+          g.over = true
+          g.winner = otherColor(userColorOf(g))
+          g.endReason = 'resign'
+          return
+        }
+        if (isUndo(text)) {
+          // 跟路由同一套规矩：盘上只有对手一手时，「悔」了也只会让它原样再下一手
+          const only = g.moves.length === 1 ? g.moves[0] : null
+          if (only && only.p !== userColorOf(g)) return
+          if (undo(g)) resumeAfterUndo(sid, g)
+          return
+        }
+        if (isAiSwitch(text)) {
+          g.aiMode = true
+          aiStep(g)
+          return
+        }
+        if (isAiOff(text)) {
+          g.aiMode = false
+          if (!g.over && isBotTurn(g)) {
+            nudge(sid, `切回你了，棋盘上该你走（${turnColor(g) === BLACK ? '黑' : '白'}）。`)
+          }
+          return
+        }
+        if (isNoMercy(text)) {
+          g.mercy = false
+          return
+        }
+        if (isMercy(text)) {
+          g.mercy = true
+          return
+        }
       }
-      if (isMercy(text)) {
-        g.mercy = true
-        return
-      }
+    }
+
+    if (!g || g.over) return
+
+    if (role === 'user') {
       const c = parseUserCoord(text)
       if (c) {
         if (!isUserTurn(g)) return // 没轮到玩家
@@ -601,7 +628,7 @@ export function apply(ctx, config = {}) {
       return
     }
 
-    // 对方（assistant，会话里的 AI 人格）
+    // 对方（assistant，会话里的 AI 人格）：AI 只能在回复里落子，这条必须保留
     if (g.aiMode) return // 代码 AI 接管时不解析它说的话
     const c = parseAssistantCoord(text)
     if (!c) return
@@ -609,14 +636,18 @@ export function apply(ctx, config = {}) {
     tryPlace(g, c.x, c.y, otherColor(userColorOf(g)))
   }
 
+
   // ── 收消息 ──
   try {
     ctx.on('session/event', (session, event) => {
       try {
         if (!session || !event) return
-        if (!allow({ agent: { session } })) return
         const sid = typeof session.id === 'string' ? session.id : ''
         if (sid === '') return
+        // 先把「这个会话在不在服务范围」记下来，再决定要不要处理
+        const inScope = allow({ agent: { session } })
+        scopeBySid.set(sid, inScope)
+        if (!inScope) return
         const type = String(event.type ?? event.kind ?? '')
         if (!/message/i.test(type)) return
         const data = event.data && typeof event.data === 'object' ? event.data : {}
@@ -867,6 +898,12 @@ export function apply(ctx, config = {}) {
                 const body = await readBody(req)
                 const sid = String(body.session || '')
                 if (sid === '') return sendJson(res, 200, { ok: false, reason: 'no-session' })
+                // 这个会话已确认被隔离规则排除（cwd 在 excludeUnder 里）：
+                // 助手那边既看不到盘也落不了子，开局只会让人白点，直接挡掉。
+                if (scopeBySid.get(sid) === false) {
+                  diag({ new: 'out-of-scope', sid })
+                  return sendJson(res, 200, { ok: false, reason: 'out-of-scope' })
+                }
                 const current = games.get(sid)
                 const wantWhite = String(body.userColor || '') === 'white'
                 // vs: 'ai' = 人机（代码 AI 接管 AI 那一方）；'pet' = 会话里的人格下；空 = 沿用/默认人格
@@ -921,6 +958,11 @@ export function apply(ctx, config = {}) {
               try {
                 const body = await readBody(req)
                 const sid = String(body.session || '')
+                if (scopeBySid.get(sid) === false) {
+                  // 已有盘但会话被排除：落子也不会有人应手，别让人以为下得动
+                  diag({ move: 'out-of-scope', sid })
+                  return sendJson(res, 200, { ok: false, reason: 'out-of-scope' })
+                }
                 const x = Number(body.x)
                 const y = Number(body.y)
                 const g = games.get(sid)

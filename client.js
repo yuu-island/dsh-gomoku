@@ -683,6 +683,8 @@ window.__ModuleLoader__.load({
             else setNote(userColor === 'white' ? '开局了，AI 执黑先走 —— 等它落第一手' : '开局了 —— 双击格子落子')
           } else if (r && r.reason === 'already-playing') setNote('这盘还在下，没重开（想作废就点「重开」）')
           else if (r && r.reason === 'over') setNote('这盘已经结束了，点「再来一局」')
+          else if (r && r.reason === 'out-of-scope')
+            setNote('这个会话的目录不在下棋范围（被隔离规则排除了），换个会话再开')
           else if (r && r.reason) setNote('开不了局：' + r.reason)
         })
       }
@@ -699,6 +701,7 @@ window.__ModuleLoader__.load({
           else if (r && r.reason === 'occupied') setNote('那儿已经有子了')
           else if (r && r.reason === 'over') setNote('这盘已经结束了')
           else if (r && r.reason === 'no-game') setNote('还没有对局')
+          else if (r && r.reason === 'out-of-scope') setNote('这个会话不在下棋范围，落子不会有人应手')
           else setNote('没落上')
         })
       }

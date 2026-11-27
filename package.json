@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-wzq",
-  "version": "1.1.7",
+  "version": "1.1.8",
   "private": true,
   "type": "module",
   "description": "Dialogue gomoku with a real board card: the plugin is the referee (board state / legality / win check / mercy hint), the AI persona in the current session is the player. Optional built-in code AI for white.",
